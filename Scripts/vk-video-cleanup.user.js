@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name			VK: Video Playlist Cleanup
 // @description		Deletes dead videos from VK playlists (deleted, private or DMCA'd)
-// @version			1.4.1
+// @version			1.5.0
 // @namespace		Mugnum.Scripts.VkVideo.Cleanup
 // @author			Mugnum
 // @license			MIT License
@@ -29,6 +29,8 @@
 	"use strict";
 
 	const YOUTUBE_API_KEY = "<api-key>";		// YouTube API key with basic permissions.
+	const VK_CLIENT_ID = "54869113";
+	const VK_REDIRECT_URI = "http://localhost:7200";
 	const OK_REQUEST_DELAY_MS = 1400;			// OK.ru embedded videos scan delay (rate limiting).
 	const DELETE_NOTIFY_AFTER_MS = 40_000;		// Notifies after a long deletion when this tab is hidden. 0 disables deletion notifications.
 	const YOUTUBE_BATCH_SIZE = 50;
@@ -39,6 +41,7 @@
 	const VK_ID_ORIGIN = "https://id.vk.ru";
 	const VK_AUTH_STORAGE_KEY = "vk-authorization";
 	const VK_SETUP_MENU = "Подключить VK ID";
+	const VK_SETUP_REDIRECT_MENU = "Подключить VK ID с перенаправлением";
 	const VK_SETUP_FINISH_MENU = "Завершить подключение VK ID";
 	const VK_MANUAL_TOKEN_MENU = "Сохранить токен VK вручную";
 	const REQUEST_TIMEOUT_MS = 20_000;
@@ -473,37 +476,78 @@
 		await refreshVkAuthorization(session);
 	}
 
-	async function startVkLogin() {
-		const saved = await GM.getValue(VK_AUTH_STORAGE_KEY, null);
-		const clientId = window.prompt("Введите ID публичного приложения VK ID с доступом к видео.", saved?.clientId ?? "")?.trim();
-		if (!clientId) {
+	async function startVkLogin(usePopup = true) {
+		if (pendingVkLogin?.exchanging) {
+			window.alert("Подключение VK ID уже завершается.");
 			return;
 		}
+		const clientId = VK_CLIENT_ID.trim();
 		if (!/^[1-9]\d*$/.test(clientId)) {
-			throw new Error("ID приложения VK должен быть числом.");
+			throw new Error("Укажите числовой ID приложения VK в VK_CLIENT_ID.");
 		}
-		const redirectUri = window.prompt("Введите доверенный адрес перенаправления из настроек приложения VK ID.", saved?.redirectUri ?? "")?.trim();
-		if (!redirectUri) {
-			return;
-		}
+		const redirectUri = VK_REDIRECT_URI.trim();
 		const redirect = parseUrl(redirectUri);
 		const isLoopback = ["localhost", "127.0.0.1", "[::1]"].includes(redirect?.hostname);
 		if (!redirect || (redirect.protocol !== "https:" && !isLoopback) || redirect.username || redirect.password || redirect.hash ||
 			["code", "state", "device_id", "error"].some(name => redirect.searchParams.has(name))) {
-			throw new Error("Укажите доверенный HTTPS-адрес или HTTP-адрес на localhost, 127.0.0.1 либо [::1], без логина, пароля и параметров ответа VK ID.");
+			throw new Error("Проверьте VK_REDIRECT_URI. Нужен доверенный HTTPS-адрес или HTTP-адрес на localhost, 127.0.0.1 либо [::1].");
+		}
+		pendingVkLogin?.popup?.close();
+		pendingVkLogin = null;
+		// Open while the menu action still has user activation. VK ID needs the opener to send its response.
+		const popup = usePopup ? window.open("about:blank", "_blank", "popup,width=800,height=800") : null;
+		if (usePopup && !popup) {
+			showVkLoginButton();
+			return;
 		}
 		const state = crypto.randomUUID();
 		const codeVerifier = Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, "0")).join("");
-		const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(codeVerifier));
-		const codeChallenge = btoa(String.fromCharCode(...new Uint8Array(digest))).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
-		const url = new URL("/authorize", VK_ID_ORIGIN);
-		url.search = new URLSearchParams({
-			client_id: clientId, redirect_uri: redirectUri, response_type: "code", scope: "video", state,
-			code_challenge: codeChallenge, code_challenge_method: "s256"
+		const login = { clientId, redirectUri, state, codeVerifier, popup, exchanging: false };
+		pendingVkLogin = login;
+		try {
+			const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(codeVerifier));
+			if (pendingVkLogin !== login) {
+				return;
+			}
+			if (popup?.closed) {
+				pendingVkLogin = null;
+				return;
+			}
+			const codeChallenge = btoa(String.fromCharCode(...new Uint8Array(digest))).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+			const url = new URL("/authorize", VK_ID_ORIGIN);
+			url.search = new URLSearchParams({
+				client_id: clientId, redirect_uri: redirectUri, response_type: "code", scope: "video", state,
+				code_challenge: codeChallenge, code_challenge_method: "s256"
+			});
+			if (popup) {
+				// Use the VK ID Web SDK popup protocol without loading the SDK on the playlist page.
+				url.searchParams.set("origin", location.origin);
+				url.searchParams.set("sdk_type", "vkid");
+				url.searchParams.set("app_id", clientId);
+				url.searchParams.set("v", "2.6.1");
+				popup.location.replace(url.href);
+			} else {
+				window.alert(`После входа скопируйте адрес, на который вас вернёт VK ID. В исходной вкладке выберите «${VK_SETUP_FINISH_MENU}» в Tampermonkey.`);
+				GM_openInTab(url.href, { active: true });
+			}
+		} catch (error) {
+			popup?.close();
+			if (pendingVkLogin === login) {
+				pendingVkLogin = null;
+			}
+			throw error;
+		}
+	}
+
+	function showVkLoginButton() {
+		const ui = new CleanupDialog(new AbortController(), "Подключение VK ID");
+		ui.finish("Нажмите кнопку, чтобы открыть окно входа VK ID.");
+		const open = ui.makeButton("Войти в VK", () => {
+			ui.close();
+			void startVkLogin().catch(error => window.alert(error.message));
 		});
-		window.alert(`После входа скопируйте адрес из новой вкладки. Вернитесь сюда и выберите «${VK_SETUP_FINISH_MENU}» в меню Tampermonkey.`);
-		pendingVkLogin = { clientId, redirectUri, state, codeVerifier };
-		GM_openInTab(url.href, { active: true });
+		ui.setActions([ui.makeButton("Отмена", () => ui.close()), open]);
+		open.focus();
 	}
 
 	async function finishVkLogin() {
@@ -517,6 +561,9 @@
 		}
 		const callback = parseUrl(result);
 		const redirect = new URL(login.redirectUri);
+		if (callback?.origin === VK_ID_ORIGIN && callback.pathname === "/authorize") {
+			throw new Error(`Это ссылка для входа в VK ID. После успешного входа нужен адрес, начинающийся с ${login.redirectUri} и содержащий code, state и device_id.`);
+		}
 		if (!callback || callback.origin !== redirect.origin || callback.pathname !== redirect.pathname || callback.username || callback.password) {
 			throw new Error("Адрес после входа не совпадает с настроенным адресом перенаправления VK ID.");
 		}
@@ -526,20 +573,48 @@
 		if (query.get("state") !== login.state || !isVkCredential(code) || !isVkCredential(deviceId) || query.has("error")) {
 			throw new Error("Не удалось подтвердить вход в VK ID. Проверьте скопированный адрес или начните подключение заново.");
 		}
-		const saved = await withExclusiveLock(async () => {
-			const authorization = { ...login, deviceId };
-			const tokens = await requestVkTokens(authorization, login.state, { grant_type: "authorization_code", code_verifier: login.codeVerifier }, { code });
-			if (typeof tokens.scope === "string" && !tokens.scope.split(/[\s,]+/).includes("video")) {
-				throw new Error("VK ID не предоставил доступ к видео. Проверьте право «video» в настройках приложения.");
-			}
-			await saveVkTokens(authorization, tokens);
-			if (pendingVkLogin === login) {
+		await completeVkLogin(login, code, deviceId);
+	}
+
+	function receiveVkLogin(event) {
+		const login = pendingVkLogin;
+		if (!login?.popup || !event.isTrusted || event.source !== login.popup || event.origin !== VK_ID_ORIGIN ||
+			event.data?.action !== `oauth2_authorize_response${login.state}`) {
+			return;
+		}
+		const payload = event.data.payload;
+		if (payload?.error) {
+			window.alert(`VK ID не завершил вход. Проверьте сообщение в окне VK или выберите «${VK_SETUP_REDIRECT_MENU}».`);
+			return;
+		}
+		if (payload?.state !== login.state || !isVkCredential(payload.code) || !isVkCredential(payload.device_id)) {
+			return;
+		}
+		void completeVkLogin(login, payload.code, payload.device_id).catch(error => window.alert(error.message));
+	}
+
+	async function completeVkLogin(login, code, deviceId) {
+		if (login !== pendingVkLogin || login.exchanging) {
+			return;
+		}
+		login.exchanging = true;
+		try {
+			const saved = await withExclusiveLock(async () => {
+				const authorization = { clientId: login.clientId, redirectUri: login.redirectUri, deviceId };
+				const tokens = await requestVkTokens(authorization, login.state, { grant_type: "authorization_code", code_verifier: login.codeVerifier }, { code });
+				if (typeof tokens.scope === "string" && !tokens.scope.split(/[\s,]+/).includes("video")) {
+					throw new Error("VK ID не предоставил доступ к видео. Проверьте право «video» в настройках приложения.");
+				}
+				await saveVkTokens(authorization, tokens);
+				return true;
+			}, showVkSettingsBusy);
+			if (saved) {
 				pendingVkLogin = null;
+				login.popup?.close();
+				window.alert("VK ID подключён. Можно запускать очистку плейлиста.");
 			}
-			return true;
-		}, showVkSettingsBusy);
-		if (saved) {
-			window.alert("VK ID подключён. Можно запускать очистку плейлиста.");
+		} finally {
+			login.exchanging = false;
 		}
 	}
 
@@ -566,7 +641,12 @@
 	}
 
 	function registerVkAuthorizationMenu() {
-		for (const [label, action] of [[VK_SETUP_MENU, startVkLogin], [VK_SETUP_FINISH_MENU, finishVkLogin], [VK_MANUAL_TOKEN_MENU, saveManualVkToken]]) {
+		window.addEventListener("message", receiveVkLogin);
+		const commands = [
+			[VK_SETUP_MENU, startVkLogin], [VK_SETUP_REDIRECT_MENU, () => startVkLogin(false)],
+			[VK_SETUP_FINISH_MENU, finishVkLogin], [VK_MANUAL_TOKEN_MENU, saveManualVkToken]
+		];
+		for (const [label, action] of commands) {
 			GM_registerMenuCommand(label, () => void action().catch(error => window.alert(error.message)));
 		}
 	}
@@ -1266,10 +1346,10 @@
 	}
 
 	class CleanupDialog {
-		constructor(controller) {
+		constructor(controller, headingText = "Очистка плейлиста") {
 			this.controller = controller;
 			this.dialog = createElement("dialog", undefined, "tm-vk-cleanup-dialog");
-			const heading = createElement("h2", "Очистка плейлиста");
+			const heading = createElement("h2", headingText);
 			heading.id = "tm-vk-cleanup-heading";
 			this.dialog.setAttribute("aria-labelledby", heading.id);
 			this.status = createElement("p", "Подготовка...");

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name			VK: Video Playlist Cleanup
 // @description		Deletes dead videos from VK playlists (deleted, private or DMCA'd)
-// @version			1.4.0
+// @version			1.4.1
 // @namespace		Mugnum.Scripts.VkVideo.Cleanup
 // @author			Mugnum
 // @license			MIT License
@@ -482,14 +482,15 @@
 		if (!/^[1-9]\d*$/.test(clientId)) {
 			throw new Error("ID приложения VK должен быть числом.");
 		}
-		const redirectUri = window.prompt("Введите HTTPS-адрес перенаправления из настроек приложения VK ID.", saved?.redirectUri ?? "")?.trim();
+		const redirectUri = window.prompt("Введите доверенный адрес перенаправления из настроек приложения VK ID.", saved?.redirectUri ?? "")?.trim();
 		if (!redirectUri) {
 			return;
 		}
 		const redirect = parseUrl(redirectUri);
-		if (redirect?.protocol !== "https:" || redirect.username || redirect.password || redirect.hash ||
+		const isLoopback = ["localhost", "127.0.0.1", "[::1]"].includes(redirect?.hostname);
+		if (!redirect || (redirect.protocol !== "https:" && !isLoopback) || redirect.username || redirect.password || redirect.hash ||
 			["code", "state", "device_id", "error"].some(name => redirect.searchParams.has(name))) {
-			throw new Error("Укажите HTTPS-адрес перенаправления без логина, пароля и параметров ответа VK ID.");
+			throw new Error("Укажите доверенный HTTPS-адрес или HTTP-адрес на localhost, 127.0.0.1 либо [::1], без логина, пароля и параметров ответа VK ID.");
 		}
 		const state = crypto.randomUUID();
 		const codeVerifier = Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, "0")).join("");

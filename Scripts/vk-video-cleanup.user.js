@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name			VK: Video Playlist Cleanup
 // @description		Deletes dead videos from VK playlists (deleted, private or DMCA'd)
-// @version			1.3.0
+// @version			1.4.0
 // @namespace		Mugnum.Scripts.VkVideo.Cleanup
 // @author			Mugnum
 // @license			MIT License
@@ -12,8 +12,13 @@
 // @grant			GM_addStyle
 // @grant			GM_xmlhttpRequest
 // @grant			GM_notification
+// @grant			GM_registerMenuCommand
+// @grant			GM_openInTab
+// @grant			GM.getValue
+// @grant			GM.setValue
 // @grant			window.focus
 // @connect			api.vk.com
+// @connect			id.vk.ru
 // @connect			www.googleapis.com
 // @connect			ok.ru
 // @run-at			document-idle
@@ -23,8 +28,6 @@
 (function () {
 	"use strict";
 
-	// An update will wipe tokens. Be sure to save them before update.
-	const VK_ACCESS_TOKEN = "vk1.a.<token>";	// Personalized VK login token. Don't share it with anyone.
 	const YOUTUBE_API_KEY = "<api-key>";		// YouTube API key with basic permissions.
 	const OK_REQUEST_DELAY_MS = 1400;			// OK.ru embedded videos scan delay (rate limiting).
 	const DELETE_NOTIFY_AFTER_MS = 40_000;		// Notifies after a long deletion when this tab is hidden. 0 disables deletion notifications.
@@ -33,6 +36,11 @@
 	const DEBUG = false;
 
 	const VK_API_VERSION = "5.199";
+	const VK_ID_ORIGIN = "https://id.vk.ru";
+	const VK_AUTH_STORAGE_KEY = "vk-authorization";
+	const VK_SETUP_MENU = "Подключить VK ID";
+	const VK_SETUP_FINISH_MENU = "Завершить подключение VK ID";
+	const VK_MANUAL_TOKEN_MENU = "Сохранить токен VK вручную";
 	const REQUEST_TIMEOUT_MS = 20_000;
 	const REQUEST_DELAY_MS = 750;
 	const RATE_LIMIT_DELAY_MS = 30_000;
@@ -47,6 +55,8 @@
 	const pendingFocusRequests = new Map();
 	let coordinationChannel = null;
 	let activeSession = null;
+	let vkAccessCache = null;
+	let pendingVkLogin = null;
 
 	class RequestTimeoutError extends Error {
 		constructor(service) {
@@ -61,7 +71,7 @@
 		}
 		// Log a snapshot that can be copied from DevTools, rather than a live object reference.
 		let snapshot = JSON.stringify(details);
-		for (const credential of [VK_ACCESS_TOKEN, YOUTUBE_API_KEY]) {
+		for (const credential of [activeSession?.vkAccessToken, vkAccessCache?.refreshToken, YOUTUBE_API_KEY]) {
 			if (credential) {
 				snapshot = snapshot.replaceAll(credential, "[redacted]");
 			}
@@ -126,9 +136,6 @@
 	}
 
 	function validateConfiguration() {
-		if (!VK_ACCESS_TOKEN.trim() || /[<>\s]/.test(VK_ACCESS_TOKEN)) {
-			throw new Error("Укажите действующий VK_ACCESS_TOKEN в начале скрипта.");
-		}
 		if (!YOUTUBE_API_KEY.trim() || /[<>\s]/.test(YOUTUBE_API_KEY)) {
 			throw new Error("Укажите действующий YOUTUBE_API_KEY в начале скрипта.");
 		}
@@ -311,9 +318,11 @@
 	}
 
 	function requestResource(details, service, session) {
-		checkSession(session);
+		if (session) {
+			checkSession(session);
+		}
 		return new Promise((resolve, reject) => {
-			const signal = session.controller.signal;
+			const signal = session?.controller.signal;
 			let request;
 			let settled = false;
 			const finish = (error, result) => {
@@ -323,7 +332,7 @@
 
 				settled = true;
 				clearTimeout(timer);
-				signal.removeEventListener("abort", cancel);
+				signal?.removeEventListener("abort", cancel);
 
 				if (error) {
 					reject(error);
@@ -341,7 +350,7 @@
 			};
 
 			const timer = setTimeout(timeout, REQUEST_TIMEOUT_MS);
-			signal.addEventListener("abort", cancel, { once: true });
+			signal?.addEventListener("abort", cancel, { once: true });
 
 			try {
 				request = GM_xmlhttpRequest({
@@ -356,7 +365,7 @@
 					},
 					onerror: () => finish(new Error(`${service}: ошибка сети. Обработка остановлена.`)),
 					ontimeout: timeout,
-					onabort: () => finish(signal.reason || new Error(`${service}: запрос прерван.`))
+					onabort: () => finish(signal?.reason || new Error(`${service}: запрос прерван.`))
 				});
 			} catch {
 				finish(new Error(`${service}: не удалось отправить запрос через Tampermonkey.`));
@@ -394,10 +403,178 @@
 		session.ui.notice("");
 	}
 
+	function isVkCredential(value) {
+		return typeof value === "string" && value.length > 0 && !/[<>\s]/.test(value);
+	}
+
+	async function requestVkTokens({ clientId, redirectUri, deviceId }, state, grantParameters, tokenParameters) {
+		const url = new URL("/oauth2/auth", VK_ID_ORIGIN);
+		url.search = new URLSearchParams({
+			client_id: clientId, redirect_uri: redirectUri, device_id: deviceId, state, ...grantParameters
+		});
+		const { status, body } = await requestJson({
+			method: "POST", url: url.href, redirect: "error", nocache: true,
+			headers: { "Content-Type": "application/x-www-form-urlencoded" }, data: new URLSearchParams(tokenParameters).toString()
+		}, "VK ID", null);
+		if (body?.error === "invalid_grant" || body?.error === "invalid_token") {
+			throw new Error(`Срок действия разрешения VK истёк или оно отозвано. Выберите «${VK_SETUP_MENU}» в Tampermonkey.`);
+		}
+		if (body?.error === "invalid_scope") {
+			throw new Error("VK ID не предоставил доступ к видео. Проверьте право «video» в настройках приложения.");
+		}
+		if (status < 200 || status >= 300 || body?.error || body?.state !== state ||
+			!isVkCredential(body.access_token) || !isVkCredential(body.refresh_token) ||
+			!Number.isSafeInteger(body.user_id) || body.user_id <= 0) {
+			throw new Error(`VK ID не выдал токены (HTTP ${status}). Проверьте настройки публичного приложения и подключите VK ID заново.`);
+		}
+		return body;
+	}
+
+	async function saveVkTokens({ clientId, redirectUri, deviceId }, tokens) {
+		const authorization = { clientId, redirectUri, deviceId, refreshToken: tokens.refresh_token, userId: tokens.user_id };
+		await GM.setValue(VK_AUTH_STORAGE_KEY, authorization);
+		vkAccessCache = { refreshToken: authorization.refreshToken, accessToken: tokens.access_token };
+		return authorization;
+	}
+
+	async function refreshVkAuthorization(session) {
+		checkSession(session);
+		const authorization = session.vkAuthorization;
+		session.ui.authorizationNotice("Обновление доступа к VK...");
+		try {
+			// Once sent, finish the exchange and save the rotated token even if cleanup is cancelled.
+			const tokens = await requestVkTokens(authorization, crypto.randomUUID(), { grant_type: "refresh_token" }, { refresh_token: authorization.refreshToken });
+			if (tokens.user_id !== authorization.userId || (session.userId !== null && tokens.user_id !== session.userId)) {
+				throw new Error("VK ID вернул токен другого пользователя. Обработка остановлена.");
+			}
+			session.vkAuthorization = await saveVkTokens(authorization, tokens);
+			checkSession(session);
+			session.vkAccessToken = tokens.access_token;
+		} finally {
+			session.ui.authorizationNotice("");
+		}
+	}
+
+	async function loadVkAuthorization(session) {
+		const authorization = await GM.getValue(VK_AUTH_STORAGE_KEY, null);
+		checkSession(session);
+		if (isVkCredential(authorization?.manualAccessToken)) {
+			session.vkAccessToken = authorization.manualAccessToken;
+			return;
+		}
+		if (!isVkCredential(authorization?.refreshToken)) {
+			throw new Error(`Выберите «${VK_SETUP_MENU}» в меню Tampermonkey.`);
+		}
+		session.vkAuthorization = authorization;
+		if (vkAccessCache?.refreshToken === authorization.refreshToken) {
+			session.vkAccessToken = vkAccessCache.accessToken;
+			return;
+		}
+		await refreshVkAuthorization(session);
+	}
+
+	async function startVkLogin() {
+		const saved = await GM.getValue(VK_AUTH_STORAGE_KEY, null);
+		const clientId = window.prompt("Введите ID публичного приложения VK ID с доступом к видео.", saved?.clientId ?? "")?.trim();
+		if (!clientId) {
+			return;
+		}
+		if (!/^[1-9]\d*$/.test(clientId)) {
+			throw new Error("ID приложения VK должен быть числом.");
+		}
+		const redirectUri = window.prompt("Введите HTTPS-адрес перенаправления из настроек приложения VK ID.", saved?.redirectUri ?? "")?.trim();
+		if (!redirectUri) {
+			return;
+		}
+		const redirect = parseUrl(redirectUri);
+		if (redirect?.protocol !== "https:" || redirect.username || redirect.password || redirect.hash ||
+			["code", "state", "device_id", "error"].some(name => redirect.searchParams.has(name))) {
+			throw new Error("Укажите HTTPS-адрес перенаправления без логина, пароля и параметров ответа VK ID.");
+		}
+		const state = crypto.randomUUID();
+		const codeVerifier = Array.from(crypto.getRandomValues(new Uint8Array(32)), byte => byte.toString(16).padStart(2, "0")).join("");
+		const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(codeVerifier));
+		const codeChallenge = btoa(String.fromCharCode(...new Uint8Array(digest))).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+		const url = new URL("/authorize", VK_ID_ORIGIN);
+		url.search = new URLSearchParams({
+			client_id: clientId, redirect_uri: redirectUri, response_type: "code", scope: "video", state,
+			code_challenge: codeChallenge, code_challenge_method: "s256"
+		});
+		window.alert(`После входа скопируйте адрес из новой вкладки. Вернитесь сюда и выберите «${VK_SETUP_FINISH_MENU}» в меню Tampermonkey.`);
+		pendingVkLogin = { clientId, redirectUri, state, codeVerifier };
+		GM_openInTab(url.href, { active: true });
+	}
+
+	async function finishVkLogin() {
+		const login = pendingVkLogin;
+		if (!login) {
+			throw new Error(`Выберите «${VK_SETUP_MENU}» или вернитесь во вкладку, где начался вход.`);
+		}
+		const result = window.prompt("Вставьте полный адрес из вкладки, в которой вы вошли в VK ID.")?.trim();
+		if (!result) {
+			return;
+		}
+		const callback = parseUrl(result);
+		const redirect = new URL(login.redirectUri);
+		if (!callback || callback.origin !== redirect.origin || callback.pathname !== redirect.pathname || callback.username || callback.password) {
+			throw new Error("Адрес после входа не совпадает с настроенным адресом перенаправления VK ID.");
+		}
+		const query = callback.searchParams;
+		const code = query.get("code");
+		const deviceId = query.get("device_id");
+		if (query.get("state") !== login.state || !isVkCredential(code) || !isVkCredential(deviceId) || query.has("error")) {
+			throw new Error("Не удалось подтвердить вход в VK ID. Проверьте скопированный адрес или начните подключение заново.");
+		}
+		const saved = await withExclusiveLock(async () => {
+			const authorization = { ...login, deviceId };
+			const tokens = await requestVkTokens(authorization, login.state, { grant_type: "authorization_code", code_verifier: login.codeVerifier }, { code });
+			if (typeof tokens.scope === "string" && !tokens.scope.split(/[\s,]+/).includes("video")) {
+				throw new Error("VK ID не предоставил доступ к видео. Проверьте право «video» в настройках приложения.");
+			}
+			await saveVkTokens(authorization, tokens);
+			if (pendingVkLogin === login) {
+				pendingVkLogin = null;
+			}
+			return true;
+		}, showVkSettingsBusy);
+		if (saved) {
+			window.alert("VK ID подключён. Можно запускать очистку плейлиста.");
+		}
+	}
+
+	async function saveManualVkToken() {
+		const token = window.prompt("Введите действующий пользовательский токен VK с доступом к видео. Он заменит сохранённое подключение VK ID.")?.trim();
+		if (!token) {
+			return;
+		}
+		if (!isVkCredential(token)) {
+			throw new Error("Проверьте, что скопировали только токен VK.");
+		}
+		const saved = await withExclusiveLock(async () => {
+			await GM.setValue(VK_AUTH_STORAGE_KEY, { manualAccessToken: token });
+			vkAccessCache = null;
+			return true;
+		}, showVkSettingsBusy);
+		if (saved) {
+			window.alert(`Токен VK сохранён. Для автоматического обновления выберите «${VK_SETUP_MENU}».`);
+		}
+	}
+
+	function showVkSettingsBusy() {
+		window.alert("Дождитесь окончания очистки плейлиста, чтобы изменить подключение VK.");
+	}
+
+	function registerVkAuthorizationMenu() {
+		for (const [label, action] of [[VK_SETUP_MENU, startVkLogin], [VK_SETUP_FINISH_MENU, finishVkLogin], [VK_MANUAL_TOKEN_MENU, saveManualVkToken]]) {
+			GM_registerMenuCommand(label, () => void action().catch(error => window.alert(error.message)));
+		}
+	}
+
 	async function callVk(method, parameters, session, isWrite = false) {
-		for (let attempt = 0; ; attempt++) {
+		let rateLimitRetries = 0;
+		for (;;) {
 			await paceRequest("VK", isWrite, session);
-			const data = new URLSearchParams({ ...parameters, access_token: VK_ACCESS_TOKEN, v: VK_API_VERSION });
+			const data = new URLSearchParams({ ...parameters, access_token: session.vkAccessToken, v: VK_API_VERSION });
 			const response = await requestJson({
 				method: "POST",
 				url: `https://api.vk.com/method/${method}`,
@@ -418,11 +595,24 @@
 					message: apiError.error_msg ?? null, parameters: safeParameters
 				});
 			}
-			if ([5, 27, 28].includes(code)) {
-				throw new Error("Токен VK недействителен или истёк. Обновите VK_ACCESS_TOKEN. Обработка остановлена.");
+			if (response.status === 401 || [5, 1117].includes(code)) {
+				vkAccessCache = null;
+				session.vkAccessToken = "";
+				if (!session.vkAuthorization) {
+					throw new Error(`Токен VK недействителен или истёк. Выберите «${VK_SETUP_MENU}» или «${VK_MANUAL_TOKEN_MENU}» в Tampermonkey.`);
+				}
+				if (session.vkRecoveryAttempted) {
+					throw new Error(`VK снова отклонил токен. Выберите «${VK_SETUP_MENU}» в Tampermonkey.`);
+				}
+				session.vkRecoveryAttempted = true;
+				await refreshVkAuthorization(session);
+				continue;
+			}
+			if ([27, 28].includes(code)) {
+				throw new Error("VK требует пользовательский токен с доступом к видео. Проверьте подключение VK ID.");
 			}
 			if (response.status === 429 || [6, 9, 29].includes(code)) {
-				await waitForRateLimit("VK", response, attempt, session);
+				await waitForRateLimit("VK", response, rateLimitRetries++, session);
 				continue;
 			}
 			if (code === 14) {
@@ -879,6 +1069,9 @@
 		if (!Number.isSafeInteger(userId) || userId <= 0) {
 			throw new Error("Не удалось определить пользователя по токену VK. Нужен пользовательский токен.");
 		}
+		if (session.vkAuthorization && userId !== session.vkAuthorization.userId) {
+			throw new Error("VK вернул данные другого пользователя. Обработка остановлена.");
+		}
 
 		session.userId = userId;
 		const album = await callVk("video.getAlbumById", { owner_id: session.playlist.ownerId, album_id: session.playlist.albumId }, session);
@@ -956,6 +1149,7 @@
 
 		session.deletionStarted = true;
 		session.deletionStartedAt = Date.now();
+		session.vkRecoveryAttempted = false;
 		for (let index = 0; index < selected.length; index++) {
 			checkSession(session);
 			const { video } = selected[index];
@@ -992,7 +1186,7 @@
 		return `Удалено видео: ${session.deletedOwned + session.removed}.`;
 	}
 
-	async function withExclusiveLock(callback, onBusy, session) {
+	async function withExclusiveLock(callback, onBusy, session = null) {
 		if (!navigator.locks?.request) {
 			throw new Error("Браузер не предоставляет блокировку вкладок. Обновите Chrome или Firefox и проверьте доступ к Web Locks.");
 		}
@@ -1003,11 +1197,15 @@
 				onBusy();
 				return;
 			}
-			session.ownsLock = true;
+			if (session) {
+				session.ownsLock = true;
+			}
 			try {
 				return await callback();
 			} finally {
-				session.ownsLock = false;
+				if (session) {
+					session.ownsLock = false;
+				}
 			}
 		});
 	}
@@ -1016,6 +1214,7 @@
 		try {
 			await withExclusiveLock(async () => {
 				validateConfiguration();
+				await loadVkAuthorization(session);
 				await readPlaylist(session);
 				checkSession(session);
 
@@ -1080,12 +1279,14 @@
 			this.bar.setAttribute("aria-label", "Прогресс обработки");
 			this.notification = createElement("p", "", "tm-vk-cleanup-notice");
 			this.notification.setAttribute("role", "status");
+			this.authorizationStatus = createElement("p", "", "tm-vk-cleanup-notice");
+			this.authorizationStatus.setAttribute("role", "status");
 			this.workerStatus = createElement("p", "");
 			this.workerStatus.setAttribute("role", "status");
 			this.workerStatus.hidden = true;
 			this.content = createElement("div", undefined, "tm-vk-cleanup-content");
 			this.actions = createElement("div", undefined, "tm-vk-cleanup-actions");
-			this.dialog.append(heading, this.status, this.bar, this.workerStatus, this.notification, this.content, this.actions);
+			this.dialog.append(heading, this.status, this.bar, this.workerStatus, this.authorizationStatus, this.notification, this.content, this.actions);
 			this.setActions([this.makeButton("Отмена", () => controller.abort())]);
 			this.dialog.addEventListener("cancel", event => {
 				event.preventDefault();
@@ -1121,6 +1322,10 @@
 
 		notice(text) {
 			this.notification.textContent = text;
+		}
+
+		authorizationNotice(text) {
+			this.authorizationStatus.textContent = text;
 		}
 
 		okProgress(resolved, total, pendingYoutube) {
@@ -1244,6 +1449,7 @@
 		const ui = new CleanupDialog(controller);
 		activeSession = {
 			playlist, controller, ui, userId: null, ownsLock: false,
+			vkAuthorization: null, vkAccessToken: "", vkRecoveryAttempted: false,
 			candidates: [], seen: new Set(), youtubeCache: new Map(),
 			total: null, scanned: 0, completed: 0, skipped: 0, removed: 0, deletedOwned: 0,
 			writeRequests: 0, lastRequests: {}, deletionStarted: false
@@ -1324,6 +1530,7 @@
 	}
 
 	installStyles();
+	registerVkAuthorizationMenu();
 	openCoordinationChannel();
 	restoreCompletionNotification();
 	debugLog("Script initialized", { playlist: getPlaylist()?.key ?? null });
